@@ -1,0 +1,766 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>Untitled-1</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    height: 100%;
+    overflow: hidden;
+    background: #0000AA;
+    font-family: Tahoma, "MS Sans Serif", "굴림", Gulim, Dotum, sans-serif;
+    color: #000;
+    user-select: none;
+    -webkit-tap-highlight-color: transparent;
+    cursor: default;  /* 1단계: 일반 화살표 */
+  }
+  /* 모든 요소 명시적으로 일반 커서 (핀휠 모드 전에는 어떤 요소 위에서도 화살표) */
+  *, *::before, *::after { cursor: inherit; }
+
+  /* ── 중앙 splash 창 ── */
+  #splash-screen {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    width: 600px;
+    height: 400px;
+    z-index: 10;
+    background-image: url('assets/splash.png');
+    background-size: 100% 100%;
+    background-repeat: no-repeat;
+    background-position: center;
+    background-color: transparent;
+    box-shadow: 0 12px 40px rgba(0, 0, 0, 0.6);
+    pointer-events: none;
+    transition: filter 0.45s ease;
+  }
+  #splash-screen.is-cracked { filter: brightness(0.45) contrast(1.25); }
+  #splash-screen.exploded { display: none; }
+
+  /* ── 로딩 오버레이 (splash 하단) ── */
+  .loading-overlay {
+    position: absolute;
+    bottom: 28px;
+    left: 32px;
+    right: 32px;
+    pointer-events: none;
+    font-family: "Helvetica Neue", "Adobe Clean", sans-serif;
+  }
+  .loading-overlay .status-text {
+    color: #fff;
+    font-size: 12px;
+    margin-bottom: 6px;
+    letter-spacing: 0.02em;
+    text-shadow: 0 1px 2px rgba(0,0,0,0.6);
+    min-height: 14px;
+  }
+  .loading-overlay .progress-track {
+    height: 14px;
+    background: #000;
+    border: 1px solid;
+    border-color: #404040 #ffffff #ffffff #404040;
+    padding: 1px;
+    box-shadow: inset 0 1px 0 rgba(0,0,0,0.4);
+  }
+  .loading-overlay .progress-fill {
+    height: 100%;
+    width: 0%;
+    background:
+      linear-gradient(90deg,
+        #cc3300 0%, #ff5500 35%, #ff8800 65%, #ffaa00 100%);
+    transition: width 0.18s linear;
+  }
+
+  /* ── 배경 거미줄 금 캔버스 (이미지 위에) ── */
+  #cracks-canvas {
+    position: fixed;
+    inset: 0;
+    z-index: 100;
+    pointer-events: none;
+  }
+
+  /* ── Matter.js 파편 캔버스 (최상단) ── */
+  #physics {
+    position: fixed;
+    inset: 0;
+    z-index: 110;
+    pointer-events: none;
+    image-rendering: pixelated;
+    image-rendering: -moz-crisp-edges;
+    image-rendering: crisp-edges;
+  }
+  body.has-physics #physics { pointer-events: auto; }
+
+  /* ── 무지개 비치볼 커서 ── */
+  body.pinwheel-mode,
+  body.pinwheel-mode * { cursor: none !important; }
+  @keyframes spin {
+    from { transform: rotate(0deg); }
+    to   { transform: rotate(360deg); }
+  }
+  .fake-cursor {
+    position: fixed;
+    width: 32px;
+    height: 32px;
+    z-index: 9999;
+    pointer-events: none;
+    display: none;
+    filter: drop-shadow(1px 2px 3px rgba(0, 0, 0, 0.5));
+  }
+  body.pinwheel-mode .fake-cursor {
+    display: block;
+    animation: spin 1s linear infinite;
+  }
+
+  /* 화면 진동 */
+  body.shaking { animation: shake 0.18s steps(3); }
+  @keyframes shake {
+    0%   { transform: translate(0, 0); }
+    33%  { transform: translate(-3px, 2px); }
+    66%  { transform: translate(2px, -3px); }
+    100% { transform: translate(0, 0); }
+  }
+
+  @media (max-width: 540px) {
+    #splash-screen { width: 88vw; height: 58vw; max-height: 60vh; }
+  }
+</style>
+</head>
+<body>
+
+  <!-- 중앙 splash 창 (이미지 + 로딩 바) -->
+  <div id="splash-screen">
+    <div class="loading-overlay" id="loading-overlay">
+      <div class="status-text" id="status-text">Initializing...</div>
+      <div class="progress-track">
+        <div class="progress-fill" id="progress-fill"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 배경 거미줄 금 캔버스 -->
+  <canvas id="cracks-canvas"></canvas>
+
+  <!-- Matter.js 파편 캔버스 -->
+  <canvas id="physics"></canvas>
+
+<script src="https://cdn.jsdelivr.net/npm/matter-js@0.19.0/build/matter.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/d3-delaunay@6/dist/d3-delaunay.min.js"></script>
+
+<script>
+(function () {
+  const PINWHEEL_DELAY_MS = 5000;
+  const MIN_PIECE_SIZE = 10;
+  let pinwheelOn = false;
+  let originalSplashCanvas = null;
+  let splashExploded = false;
+
+  /* ─────────────── 거미줄 금 캔버스 ─────────────── */
+  const crackCanvas = document.getElementById("cracks-canvas");
+  const crackCtx = crackCanvas.getContext("2d");
+  const crackEvents = [];
+
+  function resizeCrackCanvas() {
+    const dpr = window.devicePixelRatio || 1;
+    const w = window.innerWidth, h = window.innerHeight;
+    crackCanvas.width = Math.floor(w * dpr);
+    crackCanvas.height = Math.floor(h * dpr);
+    crackCanvas.style.width = w + "px";
+    crackCanvas.style.height = h + "px";
+    crackCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    redrawAllCracks();
+  }
+  function drawOneCrack(ev) {
+    crackCtx.strokeStyle = "#ffffff";
+    crackCtx.fillStyle = "#ffffff";
+    crackCtx.lineCap = "round";
+    crackCtx.lineJoin = "round";
+    for (const p of ev.paths) {
+      crackCtx.beginPath();
+      crackCtx.moveTo(p.points[0].x, p.points[0].y);
+      for (let i = 1; i < p.points.length; i++) crackCtx.lineTo(p.points[i].x, p.points[i].y);
+      crackCtx.lineWidth = p.width;
+      crackCtx.stroke();
+    }
+    crackCtx.beginPath();
+    crackCtx.arc(ev.cx, ev.cy, ev.dotR, 0, Math.PI * 2);
+    crackCtx.fill();
+  }
+  function redrawAllCracks() {
+    crackCtx.clearRect(0, 0, crackCanvas.width, crackCanvas.height);
+    for (const ev of crackEvents) drawOneCrack(ev);
+  }
+  function generateCrack(cx, cy, heavy) {
+    const paths = [];
+    const numRadials = heavy ? 14 + Math.floor(Math.random() * 6) : 9 + Math.floor(Math.random() * 4);
+    const radialLengths = [];
+    const radialAngles = [];
+    for (let i = 0; i < numRadials; i++) {
+      const angle = (Math.PI * 2 * i / numRadials) + (Math.random() - 0.5) * 0.35;
+      const length = (heavy ? 240 : 130) + Math.random() * (heavy ? 320 : 230);
+      radialAngles.push(angle);
+      radialLengths.push(length);
+      const ex = cx + Math.cos(angle) * length;
+      const ey = cy + Math.sin(angle) * length;
+      paths.push({
+        points: [{ x: cx, y: cy }, { x: ex, y: ey }],
+        width: heavy ? 1.4 + Math.random() * 1 : 1 + Math.random() * 0.8,
+      });
+    }
+    const ringCount = heavy ? 4 : 2 + Math.floor(Math.random() * 2);
+    for (let r = 0; r < ringCount; r++) {
+      const baseRatio = (r + 1) / (ringCount + 1);
+      const ringPoints = [];
+      for (let i = 0; i < numRadials; i++) {
+        const ratio = Math.max(0.15, Math.min(0.95, baseRatio + (Math.random() - 0.5) * 0.1));
+        ringPoints.push({
+          x: cx + Math.cos(radialAngles[i]) * radialLengths[i] * ratio,
+          y: cy + Math.sin(radialAngles[i]) * radialLengths[i] * ratio,
+        });
+      }
+      for (let i = 0; i < ringPoints.length; i++) {
+        if (!heavy && Math.random() < 0.18) continue;
+        paths.push({
+          points: [ringPoints[i], ringPoints[(i + 1) % ringPoints.length]],
+          width: 0.7 + Math.random() * 0.5,
+        });
+      }
+    }
+    return { cx, cy, paths, dotR: heavy ? 4 : 2.5 };
+  }
+  function addCrack(x, y, heavy) {
+    const ev = generateCrack(x, y, heavy);
+    crackEvents.push(ev);
+    drawOneCrack(ev);
+    document.body.classList.remove("shaking");
+    void document.body.offsetWidth;
+    document.body.classList.add("shaking");
+    setTimeout(() => document.body.classList.remove("shaking"), heavy ? 280 : 160);
+  }
+
+  /* ─────────────── Matter.js 셋업 ─────────────── */
+  const { Engine, Render, Runner, Bodies, Body, Composite, Events } = Matter;
+  const engine = Engine.create();
+  engine.gravity.y = 1.4;
+
+  const physCanvas = document.getElementById("physics");
+  const render = Render.create({
+    canvas: physCanvas,
+    engine: engine,
+    options: {
+      width: window.innerWidth,
+      height: window.innerHeight,
+      wireframes: false,
+      background: "transparent",
+      pixelRatio: 0.55,
+    },
+  });
+  function buildWalls() {
+    const w = window.innerWidth, h = window.innerHeight;
+    return [
+      Bodies.rectangle(w / 2, h + 30, w + 60, 60, { isStatic: true, render: { visible: false } }),
+      Bodies.rectangle(-30, h / 2, 60, h * 2, { isStatic: true, render: { visible: false } }),
+      Bodies.rectangle(w + 30, h / 2, 60, h * 2, { isStatic: true, render: { visible: false } }),
+    ];
+  }
+  let walls = buildWalls();
+  Composite.add(engine.world, walls);
+  Render.run(render);
+  Runner.run(Runner.create(), engine);
+
+  /* ─────────────── Voronoi 유틸 ─────────────── */
+  function makeVoronoiCells(seedPoints, bbox) {
+    const delaunay = d3.Delaunay.from(seedPoints);
+    const voronoi = delaunay.voronoi([bbox.minX, bbox.minY, bbox.maxX, bbox.maxY]);
+    const cells = [];
+    for (let i = 0; i < seedPoints.length; i++) {
+      const poly = voronoi.cellPolygon(i);
+      if (!poly || poly.length < 4) { cells.push(null); continue; }
+      const verts = [];
+      for (let j = 0; j < poly.length - 1; j++) verts.push({ x: poly[j][0], y: poly[j][1] });
+      cells.push(verts);
+    }
+    return cells;
+  }
+  function polygonCentroid(verts) {
+    let area = 0, cx = 0, cy = 0;
+    for (let i = 0; i < verts.length; i++) {
+      const a = verts[i];
+      const b = verts[(i + 1) % verts.length];
+      const f = a.x * b.y - b.x * a.y;
+      area += f;
+      cx += (a.x + b.x) * f;
+      cy += (a.y + b.y) * f;
+    }
+    area *= 0.5;
+    if (Math.abs(area) < 0.001) {
+      const bb = polygonBbox(verts);
+      return { x: (bb.minX + bb.maxX) / 2, y: (bb.minY + bb.maxY) / 2 };
+    }
+    return { x: cx / (6 * area), y: cy / (6 * area) };
+  }
+  function polygonBbox(verts) {
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const v of verts) {
+      if (v.x < minX) minX = v.x;
+      if (v.y < minY) minY = v.y;
+      if (v.x > maxX) maxX = v.x;
+      if (v.y > maxY) maxY = v.y;
+    }
+    return { minX, minY, maxX, maxY };
+  }
+  function createVoronoiBody(cellVerts, sourceCanvas, sourceTopLeftInCell) {
+    const centroid = polygonCentroid(cellVerts);
+    if (!isFinite(centroid.x) || !isFinite(centroid.y)) return null;
+    const localVerts = cellVerts.map(v => ({ x: v.x - centroid.x, y: v.y - centroid.y }));
+    let body;
+    try {
+      body = Bodies.fromVertices(0, 0, [localVerts], {
+        restitution: 0.55,
+        friction: 0.08,
+        frictionAir: 0.006,
+        density: 0.001,
+        render: { visible: false },
+      });
+    } catch (e) { return null; }
+    if (!body) return null;
+    body.plugin = {
+      sourceCanvas: sourceCanvas,
+      sourceTopLeft: { x: sourceTopLeftInCell.x - centroid.x, y: sourceTopLeftInCell.y - centroid.y },
+      localVerts: localVerts,
+      cellCentroid: centroid,
+    };
+    return body;
+  }
+
+  /* ─────────────── splash 폭발 ─────────────── */
+  function explodeSplash(clickX, clickY) {
+    if (splashExploded) return;
+    const splashEl = document.getElementById("splash-screen");
+    const splashRect = splashEl.getBoundingClientRect();
+
+    html2canvas(splashEl, { backgroundColor: null, scale: 1, logging: false }).then((cv) => {
+      let working = cv;
+      if (cv.width !== splashRect.width || cv.height !== splashRect.height) {
+        const c2 = document.createElement("canvas");
+        c2.width = splashRect.width;
+        c2.height = splashRect.height;
+        c2.getContext("2d").drawImage(cv, 0, 0, splashRect.width, splashRect.height);
+        working = c2;
+      }
+      originalSplashCanvas = working;
+
+      const localCx = clickX - splashRect.left;
+      const localCy = clickY - splashRect.top;
+      const W = splashRect.width, H = splashRect.height;
+      const seedCount = 28;
+      const seeds = [];
+      seeds.push([localCx, localCy]);
+      for (let i = 1; i < seedCount; i++) {
+        if (Math.random() < 0.5) {
+          const a = Math.random() * Math.PI * 2;
+          const r = Math.random() * Math.min(W, H) * 0.3;
+          seeds.push([
+            Math.max(2, Math.min(W - 2, localCx + Math.cos(a) * r)),
+            Math.max(2, Math.min(H - 2, localCy + Math.sin(a) * r)),
+          ]);
+        } else {
+          seeds.push([Math.random() * W, Math.random() * H]);
+        }
+      }
+      const cells = makeVoronoiCells(seeds, { minX: 0, minY: 0, maxX: W, maxY: H });
+      const pieces = [];
+      for (let i = 0; i < cells.length; i++) {
+        const cell = cells[i];
+        if (!cell) continue;
+        const body = createVoronoiBody(cell, originalSplashCanvas, { x: 0, y: 0 });
+        if (!body) continue;
+        const c = body.plugin.cellCentroid;
+        Body.setPosition(body, { x: splashRect.left + c.x, y: splashRect.top + c.y });
+        // 클릭 위치에서 외향 + 중력으로 떨어짐
+        const offX = c.x - localCx;
+        const offY = c.y - localCy;
+        const dist = Math.hypot(offX, offY) || 1;
+        const speed = 2 + Math.random() * 4;
+        Body.setVelocity(body, {
+          x: (offX / dist) * speed + (Math.random() - 0.5) * 1.5,
+          y: (offY / dist) * speed - 1 + Math.random() * 0.5,
+        });
+        Body.setAngularVelocity(body, (Math.random() - 0.5) * 0.3);
+        pieces.push(body);
+      }
+      Composite.add(engine.world, pieces);
+      splashEl.classList.add("exploded");
+      splashExploded = true;
+      document.body.classList.add("has-physics");
+      playGlassCrash();
+      document.body.classList.add("shaking");
+      setTimeout(() => document.body.classList.remove("shaking"), 280);
+    }).catch((err) => {
+      console.error("explode fail:", err);
+      splashEl.classList.add("exploded");
+      splashExploded = true;
+    });
+  }
+
+  /* ─────────────── 재분할 (무한 분쇄) ─────────────── */
+  function voronoiSubdivide(body, clickX, clickY) {
+    const p = body.plugin;
+    if (!p || !p.localVerts) return;
+    const w = body.bounds.max.x - body.bounds.min.x;
+    const h = body.bounds.max.y - body.bounds.min.y;
+    if (w < MIN_PIECE_SIZE || h < MIN_PIECE_SIZE) return;
+
+    const cosA = Math.cos(-body.angle), sinA = Math.sin(-body.angle);
+    const dx = clickX - body.position.x, dy = clickY - body.position.y;
+    const lcx = dx * cosA - dy * sinA;
+    const lcy = dx * sinA + dy * cosA;
+
+    const bbox = polygonBbox(p.localVerts);
+    const bw = bbox.maxX - bbox.minX, bh = bbox.maxY - bbox.minY;
+
+    const seedCount = Math.max(4, Math.min(8, Math.floor(Math.min(bw, bh) / 8)));
+    const seeds = [];
+    seeds.push([lcx, lcy]);
+    const spread = Math.min(bw, bh) * 0.4;
+    for (let i = 1; i < seedCount; i++) {
+      const a = (Math.PI * 2 * i / seedCount) + (Math.random() - 0.5) * 0.8;
+      const r = spread * (0.3 + Math.random() * 0.7);
+      seeds.push([
+        Math.max(bbox.minX + 0.5, Math.min(bbox.maxX - 0.5, lcx + Math.cos(a) * r)),
+        Math.max(bbox.minY + 0.5, Math.min(bbox.maxY - 0.5, lcy + Math.sin(a) * r)),
+      ]);
+    }
+    const cells = makeVoronoiCells(seeds, bbox);
+
+    Composite.remove(engine.world, body);
+    const cosB = Math.cos(body.angle), sinB = Math.sin(body.angle);
+    const children = [];
+    for (let i = 0; i < cells.length; i++) {
+      const cell = cells[i];
+      if (!cell) continue;
+      const child = createVoronoiBody(cell, p.sourceCanvas, p.sourceTopLeft);
+      if (!child) continue;
+      const cInParent = child.plugin.cellCentroid;
+      const worldX = body.position.x + cInParent.x * cosB - cInParent.y * sinB;
+      const worldY = body.position.y + cInParent.x * sinB + cInParent.y * cosB;
+      Body.setPosition(child, { x: worldX, y: worldY });
+      Body.setAngle(child, body.angle);
+      const offX = cInParent.x - lcx;
+      const offY = cInParent.y - lcy;
+      const sp = 3 + Math.random() * 4;
+      const wox = offX * cosB - offY * sinB;
+      const woy = offX * sinB + offY * cosB;
+      const wdist = Math.hypot(wox, woy) || 1;
+      Body.setVelocity(child, {
+        x: (wox / wdist) * sp + (Math.random() - 0.5) * 1.5,
+        y: (woy / wdist) * sp + (Math.random() - 0.5) * 1.5 - 1.5,
+      });
+      Body.setAngularVelocity(child, (Math.random() - 0.5) * 0.6);
+      children.push(child);
+    }
+    Composite.add(engine.world, children);
+    playSubdivide(Math.min(w, h));
+  }
+
+  /* ─────────────── 커스텀 렌더 (텍스처 클립) ─────────────── */
+  Events.on(render, "afterRender", () => {
+    const ctx = render.context;
+    const bodies = Composite.allBodies(engine.world);
+    for (const body of bodies) {
+      if (body.isStatic) continue;
+      const p = body.plugin;
+      if (!p || !p.localVerts || !p.sourceCanvas) continue;
+      ctx.save();
+      ctx.translate(body.position.x, body.position.y);
+      ctx.rotate(body.angle);
+      ctx.beginPath();
+      const lv = p.localVerts;
+      ctx.moveTo(lv[0].x, lv[0].y);
+      for (let i = 1; i < lv.length; i++) ctx.lineTo(lv[i].x, lv[i].y);
+      ctx.closePath();
+      ctx.save();
+      ctx.clip();
+      ctx.drawImage(p.sourceCanvas, p.sourceTopLeft.x, p.sourceTopLeft.y);
+      ctx.restore();
+      ctx.strokeStyle = "#000";
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.restore();
+    }
+  });
+
+  /* ─────────────── 사운드 ─────────────── */
+  let _ctx = null;
+  function audioCtx() {
+    if (!_ctx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (AC) _ctx = new AC();
+    }
+    return _ctx;
+  }
+  function playGlassCrash() {
+    const c = audioCtx(); if (!c) return;
+    const now = c.currentTime;
+    const dur = 0.32;
+    const buf = c.createBuffer(1, c.sampleRate * dur, c.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < data.length; i++) data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / data.length, 1.3);
+    const src = c.createBufferSource(); src.buffer = buf;
+    const filter = c.createBiquadFilter();
+    filter.type = "highpass"; filter.frequency.value = 1500;
+    const ng = c.createGain(); ng.gain.value = 0.55;
+    src.connect(filter); filter.connect(ng); ng.connect(c.destination);
+    src.start(now);
+    const osc = c.createOscillator();
+    osc.type = "sawtooth";
+    osc.frequency.setValueAtTime(180, now);
+    osc.frequency.exponentialRampToValueAtTime(45, now + 0.3);
+    const og = c.createGain();
+    og.gain.setValueAtTime(0.22, now);
+    og.gain.exponentialRampToValueAtTime(0.001, now + 0.36);
+    osc.connect(og); og.connect(c.destination);
+    osc.start(now); osc.stop(now + 0.4);
+    const ping = c.createOscillator();
+    ping.type = "triangle";
+    ping.frequency.setValueAtTime(2400, now);
+    ping.frequency.exponentialRampToValueAtTime(800, now + 0.25);
+    const pg = c.createGain();
+    pg.gain.setValueAtTime(0.16, now);
+    pg.gain.exponentialRampToValueAtTime(0.001, now + 0.28);
+    ping.connect(pg); pg.connect(c.destination);
+    ping.start(now); ping.stop(now + 0.3);
+  }
+  function playCrackPing() {
+    const c = audioCtx(); if (!c) return;
+    const now = c.currentTime;
+    const osc = c.createOscillator();
+    osc.type = "triangle";
+    osc.frequency.setValueAtTime(3600, now);
+    osc.frequency.exponentialRampToValueAtTime(1500, now + 0.18);
+    const g = c.createGain();
+    g.gain.setValueAtTime(0.14, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
+    osc.connect(g); g.connect(c.destination);
+    osc.start(now); osc.stop(now + 0.24);
+    const dur = 0.05;
+    const buf = c.createBuffer(1, c.sampleRate * dur, c.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < data.length; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / data.length);
+    const src = c.createBufferSource(); src.buffer = buf;
+    const f = c.createBiquadFilter();
+    f.type = "highpass"; f.frequency.value = 4500;
+    const ng = c.createGain(); ng.gain.value = 0.32;
+    src.connect(f); f.connect(ng); ng.connect(c.destination);
+    src.start(now);
+  }
+  // 하드디스크 읽는 작은 ticking 노이즈
+  function playHDDTick() {
+    const c = audioCtx(); if (!c) return;
+    const now = c.currentTime;
+    const dur = 0.025;
+    const buf = c.createBuffer(1, c.sampleRate * dur, c.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < data.length; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / data.length);
+    const src = c.createBufferSource(); src.buffer = buf;
+    const filter = c.createBiquadFilter();
+    filter.type = "bandpass";
+    filter.frequency.value = 250 + Math.random() * 350;
+    filter.Q.value = 6;
+    const g = c.createGain(); g.gain.value = 0.05;
+    src.connect(filter); filter.connect(g); g.connect(c.destination);
+    src.start(now);
+  }
+
+  // 불길한 시스템 비프 (무지개 휠 등장 직전)
+  function playSystemBeep() {
+    const c = audioCtx(); if (!c) return;
+    const now = c.currentTime;
+    [
+      { f: 466, t: 0,    d: 0.16 },  // Bb
+      { f: 415, t: 0.18, d: 0.22 },  // Ab — 음울하게 떨어짐
+    ].forEach(({ f, t, d }) => {
+      const osc = c.createOscillator();
+      osc.type = "square";
+      osc.frequency.value = f;
+      const g = c.createGain();
+      g.gain.setValueAtTime(0.14, now + t);
+      g.gain.exponentialRampToValueAtTime(0.001, now + t + d);
+      osc.connect(g); g.connect(c.destination);
+      osc.start(now + t); osc.stop(now + t + d + 0.01);
+    });
+  }
+
+  function playSubdivide(pieceSize) {
+    const c = audioCtx(); if (!c) return;
+    const now = c.currentTime;
+    const baseFreq = Math.max(700, Math.min(6500, 14000 / Math.max(4, pieceSize)));
+    const osc = c.createOscillator();
+    osc.type = "square";
+    osc.frequency.setValueAtTime(baseFreq, now);
+    osc.frequency.exponentialRampToValueAtTime(baseFreq * 0.45, now + 0.04);
+    const g = c.createGain();
+    g.gain.setValueAtTime(0.07, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.06);
+    osc.connect(g); g.connect(c.destination);
+    osc.start(now); osc.stop(now + 0.07);
+    const dur = 0.05;
+    const buf = c.createBuffer(1, c.sampleRate * dur, c.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < data.length; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / data.length);
+    const src = c.createBufferSource(); src.buffer = buf;
+    const filter = c.createBiquadFilter();
+    filter.type = "highpass"; filter.frequency.value = baseFreq * 0.5;
+    const ng = c.createGain(); ng.gain.value = 0.22;
+    src.connect(filter); filter.connect(ng); ng.connect(c.destination);
+    src.start(now);
+  }
+
+  /* ─────────────── 클릭 핸들러 ─────────────── */
+  function findBodyAtPoint(x, y) {
+    const bodies = Composite.allBodies(engine.world).filter(b => !b.isStatic);
+    return Matter.Query.point(bodies, { x, y })[0];
+  }
+  function handleClick(x, y) {
+    if (!pinwheelOn) return;
+
+    // 1) 떨어진 파편 클릭 → 무한 재분할
+    const body = findBodyAtPoint(x, y);
+    if (body) {
+      voronoiSubdivide(body, x, y);
+      return;
+    }
+
+    // 2) splash 영역 클릭 → 폭발 (Matter.js 조각으로 변환 + 와장창)
+    const splashEl = document.getElementById("splash-screen");
+    if (!splashExploded) {
+      const r = splashEl.getBoundingClientRect();
+      if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) {
+        splashEl.classList.add("is-cracked");
+        explodeSplash(x, y);
+        return;
+      }
+    }
+
+    // 3) 배경 클릭 → 거미줄 금만 추가 (가벼운 액정 깨짐)
+    addCrack(x, y, false);
+    playCrackPing();
+  }
+  document.addEventListener("mousedown", (ev) => handleClick(ev.clientX, ev.clientY));
+  document.addEventListener("touchstart", (ev) => {
+    if (!ev.touches[0]) return;
+    handleClick(ev.touches[0].clientX, ev.touches[0].clientY);
+    if (pinwheelOn) ev.preventDefault();
+  }, { passive: false });
+
+  /* ─────────────── 로딩 시퀀스 (4단계) ─────────────── */
+  let fakeCursor = null;
+  const STATUSES = [
+    "Initializing...",
+    "Loading Plugins...",
+    "Checking Fonts...",
+    "Loading Brushes...",
+    "Initializing GPU acceleration...",
+    "Loading Workspace...",
+    "Reading Preferences...",
+    "Loading Color Engine...",
+    "Loading Symbols...",
+    "Verifying license...",
+    "Almost ready...",
+  ];
+  function activatePinwheel() {
+    // 시스템 비프 (불길)
+    playSystemBeep();
+    pinwheelOn = true;
+    document.body.classList.add("pinwheel-mode");
+    fakeCursor = document.createElement("img");
+    fakeCursor.src = "assets/cursor.png";
+    fakeCursor.className = "fake-cursor";
+    fakeCursor.alt = "";
+    document.body.appendChild(fakeCursor);
+    window.addEventListener("mousemove", (e) => {
+      if (!fakeCursor) return;
+      fakeCursor.style.left = (e.clientX - 16) + "px";
+      fakeCursor.style.top = (e.clientY - 16) + "px";
+    });
+    // 상태 텍스트도 멈춘 듯한 느낌
+    const sEl = document.getElementById("status-text");
+    if (sEl) sEl.textContent = "Not Responding";
+  }
+  function startLoadingSequence() {
+    const statusEl = document.getElementById("status-text");
+    const fillEl = document.getElementById("progress-fill");
+    if (!statusEl || !fillEl) return;
+    const PROGRESS_DURATION = 3500;  // 0 → 99% 까지 3.5초
+    const startTime = Date.now();
+    let statusIdx = 0;
+    const ticker = setInterval(() => {
+      const elapsed = Date.now() - startTime;
+      if (elapsed >= PROGRESS_DURATION) {
+        // 99% 에서 멈춤 (the trap)
+        clearInterval(ticker);
+        fillEl.style.width = "99%";
+        statusEl.textContent = "Almost ready...";
+        // 1.5초 침묵 → 무지개 휠
+        setTimeout(activatePinwheel, 1500);
+        return;
+      }
+      // 진행률 업데이트 (살짝 비선형)
+      const ratio = elapsed / PROGRESS_DURATION;
+      const pct = Math.min(99, ratio * 99 + (Math.random() - 0.3) * 2);
+      fillEl.style.width = Math.max(0, pct).toFixed(1) + "%";
+      // 상태 텍스트 변경 (250ms 마다)
+      statusIdx = (statusIdx + 1) % STATUSES.length;
+      statusEl.textContent = STATUSES[statusIdx];
+      // 하드디스크 ticking 사운드 (랜덤하게 1~2개)
+      if (Math.random() < 0.85) playHDDTick();
+      if (Math.random() < 0.45) setTimeout(playHDDTick, 60 + Math.random() * 80);
+    }, 240);
+  }
+  // 사용자 첫 인터랙션 후 AudioContext 활성화 가능 — 페이지 로드 시 시퀀스 시작
+  // 사운드는 첫 클릭/터치 후 부터 들림 (브라우저 정책)
+  startLoadingSequence();
+
+  /* ─────────────── 리사이즈 ─────────────── */
+  function handleResize() {
+    const w = window.innerWidth, h = window.innerHeight;
+    const pr = render.options.pixelRatio || 1;
+    render.options.width = w; render.options.height = h;
+    render.canvas.width = Math.floor(w * pr);
+    render.canvas.height = Math.floor(h * pr);
+    render.canvas.style.width = w + "px";
+    render.canvas.style.height = h + "px";
+    Composite.remove(engine.world, walls);
+    walls = buildWalls();
+    Composite.add(engine.world, walls);
+    // 화면 밖 파편 텔레포트
+    const PAD = 20;
+    const dyn = Composite.allBodies(engine.world).filter(b => !b.isStatic);
+    for (const b of dyn) {
+      const bw = b.bounds.max.x - b.bounds.min.x;
+      const bh = b.bounds.max.y - b.bounds.min.y;
+      let nx = b.position.x, ny = b.position.y;
+      const minX = bw / 2 + PAD, maxX = w - bw / 2 - PAD;
+      const minY = bh / 2 + PAD, maxY = h - bh / 2 - PAD;
+      if (nx < minX) nx = minX; else if (nx > maxX) nx = Math.max(minX, maxX);
+      if (ny < minY) ny = minY; else if (ny > maxY) ny = Math.max(minY, maxY);
+      if (nx !== b.position.x || ny !== b.position.y) {
+        Body.setPosition(b, { x: nx, y: ny });
+        Body.setVelocity(b, { x: 0, y: 0 });
+      }
+    }
+    resizeCrackCanvas();
+  }
+  window.addEventListener("resize", handleResize);
+
+  /* ─────────────── 초기화 ─────────────── */
+  resizeCrackCanvas();
+})();
+</script>
+
+</body>
+</html>
