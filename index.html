@@ -13,9 +13,14 @@
     font-family: Tahoma, "MS Sans Serif", "굴림", Gulim, Dotum, sans-serif;
     color: #000;
     user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
     -webkit-tap-highlight-color: transparent;
+    touch-action: manipulation;  /* 더블탭 줌 차단 */
     cursor: default;  /* 1단계: 일반 화살표 */
   }
+  /* 모든 인터랙티브 요소에도 명시적으로 (터치 줌 새지 않게) */
+  *, canvas, div, img { touch-action: manipulation; }
   /* 모든 요소 명시적으로 일반 커서 (핀휠 모드 전에는 어떤 요소 위에서도 화살표) */
   *, *::before, *::after { cursor: inherit; }
 
@@ -682,11 +687,19 @@
     fakeCursor.className = "fake-cursor";
     fakeCursor.alt = "";
     document.body.appendChild(fakeCursor);
-    window.addEventListener("mousemove", (e) => {
+    function moveFake(x, y) {
       if (!fakeCursor) return;
-      fakeCursor.style.left = (e.clientX - 16) + "px";
-      fakeCursor.style.top = (e.clientY - 16) + "px";
-    });
+      fakeCursor.style.left = (x - 16) + "px";
+      fakeCursor.style.top = (y - 16) + "px";
+    }
+    window.addEventListener("mousemove", (e) => moveFake(e.clientX, e.clientY));
+    // 모바일: 터치도 따라옴
+    window.addEventListener("touchstart", (e) => {
+      if (e.touches[0]) moveFake(e.touches[0].clientX, e.touches[0].clientY);
+    }, { passive: true });
+    window.addEventListener("touchmove", (e) => {
+      if (e.touches[0]) moveFake(e.touches[0].clientX, e.touches[0].clientY);
+    }, { passive: true });
     // 상태 텍스트도 멈춘 듯한 느낌
     const sEl = document.getElementById("status-text");
     if (sEl) sEl.textContent = "Not Responding";
